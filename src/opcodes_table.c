@@ -109,14 +109,13 @@ edxn_error_t edxn_op_table(edxn_vm_t *vm, uint8_t op,
         if (col < 0) return EDXN_OK;
         int row = vm->table_state.row;
         if (row < 0) {
-            edxn_reg_set_s(&vm->regs, a0->u.reg.index, (const uint8_t *)"", 0);
+            edxn_reg_set_s_text(&vm->regs, a0->u.reg.index, "", 0);
             return EDXN_OK;
         }
         if (row >= tbl->rows) return EDXN_OK;
         const char *cell = edxn_table_get_cell(tbl, td, row + 1, col);
         if (cell)
-            edxn_reg_set_s(&vm->regs, a0->u.reg.index,
-                            (const uint8_t *)cell, strlen(cell));
+            edxn_reg_set_s_text(&vm->regs, a0->u.reg.index, cell, strlen(cell));
         return EDXN_OK;
     }
 

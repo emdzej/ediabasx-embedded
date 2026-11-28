@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* The checks call the code under test: keep them in Release builds too. */
+#undef NDEBUG
 #include <assert.h>
 #include "ediabasx/registers.h"
 #include "ediabasx/flags.h"
@@ -8,6 +10,7 @@
 #include "ediabasx/decode.h"
 #include "ediabasx/result.h"
 #include "ediabasx/vm.h"
+#include "../src/vm_internal.h"
 
 static void test_registers(void) {
     edxn_registers_t regs;
@@ -221,6 +224,24 @@ static void test_binary_params(void) {
     printf("  PASS: test_binary_params\n");
 }
 
+static void test_text_nul(void) {
+    /* Text that tabget / flt2a / stoken / xtype store carries a NUL in
+       its length, as C# SetStringData: tabget "DATA_TYPE" = "2" must
+       scmp-equal the immediate "2" ([32 00]). Without it MS43's status
+       jobs ended in ERROR_FUNCTION_BETRIEBSWLESEN. */
+    edxn_registers_t r;
+    memset(&r, 0, sizeof(r));
+    edxn_reg_set_s_text(&r, 1, "2", 1);
+    size_t len;
+    const uint8_t *s = edxn_reg_get_s(&r, 1, &len);
+    static const uint8_t imm[] = {0x32, 0x00};
+    assert(len == sizeof(imm) && memcmp(s, imm, sizeof(imm)) == 0);
+    edxn_reg_set_s_text(&r, 1, "", 0);
+    s = edxn_reg_get_s(&r, 1, &len);
+    assert(len == 1 && s[0] == 0);
+    printf("  PASS: test_text_nul\n");
+}
+
 int main(void) {
     printf("VM core tests:\n");
     test_registers();
@@ -230,6 +251,7 @@ int main(void) {
     test_decode_instruction();
     test_binary_params();
     test_results();
+    test_text_nul();
     printf("All VM tests passed.\n");
     return 0;
 }

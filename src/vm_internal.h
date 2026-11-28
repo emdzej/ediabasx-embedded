@@ -329,6 +329,22 @@ static inline void edxn_write_string(edxn_vm_t *vm,
     edxn_write_binary(vm, op, (const uint8_t *)str, strlen(str));
 }
 
+/* ── Store text the way C# Operand.SetStringData does ───────────────
+   The bytes plus a trailing NUL, counted in the register's length, so
+   `scmp` against a string immediate (which carries its NUL) matches:
+   tabget "DATA_TYPE" = "2" must equal "2" ([32 00]). Used by tabget,
+   flt2a, stoken and xtype, as in the TS reference (setStringValue);
+   fix2hex & co. store without the NUL there too (writePolyString). */
+
+static inline void edxn_reg_set_s_text(edxn_registers_t *r, int idx,
+                                       const char *s, size_t len) {
+    uint8_t tmp[EDXN_S_REG_MAXLEN];
+    if (len > EDXN_S_REG_MAXLEN - 1) len = EDXN_S_REG_MAXLEN - 1;
+    memcpy(tmp, s, len);
+    tmp[len] = 0;
+    edxn_reg_set_s(r, idx, tmp, len + 1);
+}
+
 /* ── Mask / sign-mask helpers ─────────────────────────────────────── */
 
 static inline uint32_t edxn_mask(int byte_len) {

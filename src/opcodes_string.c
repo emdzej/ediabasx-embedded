@@ -204,8 +204,7 @@ edxn_error_t edxn_op_string(edxn_vm_t *vm, uint8_t op,
         }
         if (cur < target) { vm->flags.z = true; return EDXN_OK; }
         size_t tlen = (size_t)(p - tok_start);
-        edxn_reg_set_s(&vm->regs, a0->u.reg.index,
-                        (const uint8_t *)tok_start, tlen);
+        edxn_reg_set_s_text(&vm->regs, a0->u.reg.index, tok_start, tlen);
         vm->flags.z = false;
         return EDXN_OK;
     }
@@ -270,8 +269,7 @@ edxn_error_t edxn_op_string(edxn_vm_t *vm, uint8_t op,
         double val = edxn_resolve_float(vm, a1);
         char buf[64];
         snprintf(buf, sizeof(buf), "%.*f", vm->float_precision, val);
-        edxn_reg_set_s(&vm->regs, a0->u.reg.index,
-                        (const uint8_t *)buf, strlen(buf));
+        edxn_reg_set_s_text(&vm->regs, a0->u.reg.index, buf, strlen(buf));
         return EDXN_OK;
     }
 

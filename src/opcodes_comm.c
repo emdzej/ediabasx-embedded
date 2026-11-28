@@ -217,8 +217,7 @@ edxn_error_t edxn_op_comm(edxn_vm_t *vm, uint8_t op,
         const char *itype = vm->transport->interface_type
             ? vm->transport->interface_type(vm->transport) : NULL;
         if (itype)
-            edxn_reg_set_s(&vm->regs, a0->u.reg.index,
-                            (const uint8_t *)itype, strlen(itype));
+            edxn_reg_set_s_text(&vm->regs, a0->u.reg.index, itype, strlen(itype));
         else
             edxn_reg_clear_s(&vm->regs, a0->u.reg.index);
         return EDXN_OK;
