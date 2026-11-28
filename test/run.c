@@ -23,7 +23,9 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
 }
 
 static void print_prg_info(const edxn_prg_t *prg) {
-    printf("Format:   %s\n", prg->decoded ? "EDIABAS OBJECT" : "Legacy binary");
+    /* a table, not `c ? "a" : "b"`: that choice crashes clang's MIPS backend under the navx SDK */
+    static const char *const formats[] = {"Legacy binary", "EDIABAS OBJECT"};
+    printf("Format:   %s\n", formats[prg->decoded ? 1 : 0]);
     printf("Version:  %u\n", prg->header.version);
 
     if (prg->metadata.ecu[0])
@@ -186,8 +188,15 @@ int main(int argc, char *argv[]) {
         char *slash = strrchr(ecu_dir, '/');
         if (slash) *slash = '\0'; else ecu_dir[0] = '.', ecu_dir[1] = '\0';
 
+#ifdef EDXN_OS9
+        /* the _fn pointers: the navx SDK's position-independent code can't
+           take a function's address in code */
+        edxn_ediabas_set_sgbd_loader(&eb, edxn_vm_os9_sgbd_loader_fn, ecu_dir);
+        edxn_ediabas_set_table_loader(&eb, edxn_vm_os9_table_loader_fn, ecu_dir);
+#else
         edxn_ediabas_set_sgbd_loader(&eb, edxn_vm_posix_sgbd_loader, ecu_dir);
         edxn_ediabas_set_table_loader(&eb, edxn_vm_posix_table_loader, ecu_dir);
+#endif
 
         /* Hand prg + data ownership to the wrapper. Both must NOT be
            freed locally from this point — the wrapper frees them on

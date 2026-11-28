@@ -226,4 +226,14 @@ edxn_error_t edxn_vm_posix_sgbd_loader(void *ctx, const char *variant_name,
 edxn_error_t edxn_vm_posix_table_loader(void *ctx, const char *file_name,
                                          edxn_prg_t **out_prg, uint8_t **out_bytes);
 
+/* The same for OS-9 (platform/os9: NavX on the BMW MK4 nav). */
+edxn_error_t edxn_vm_os9_sgbd_loader(void *ctx, const char *variant_name,
+                                      edxn_prg_t **out_prg, uint8_t **out_bytes);
+edxn_error_t edxn_vm_os9_table_loader(void *ctx, const char *file_name,
+                                       edxn_prg_t **out_prg, uint8_t **out_bytes);
+/* The same two as pointers in data: OS-9 code is position-independent and
+   can't take a function's address itself. */
+extern edxn_sgbd_loader_fn edxn_vm_os9_sgbd_loader_fn;
+extern edxn_table_loader_fn edxn_vm_os9_table_loader_fn;
+
 #endif
