@@ -33,6 +33,5 @@ jobs:
       - name: Build
         run: cmake --build build -j
 
-      # ctest intentionally not wired yet — test_results in test_vm.c
-      # aborts on local macOS (exit 134). Re-enable as a separate step
-      # once that's resolved.
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

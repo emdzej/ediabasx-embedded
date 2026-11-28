@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* The checks call the code under test: keep them in Release builds too. */
+#undef NDEBUG
 #include <assert.h>
 #include "ediabasx/ediabas.h"
 #include "ediabasx/prg.h"
