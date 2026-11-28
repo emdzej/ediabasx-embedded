@@ -68,6 +68,23 @@ typedef struct {
     size_t            code_len;
 } edxn_prg_t;
 
+/* The SGBD's own description of its jobs (the text section): JOBNAME,
+   JOBCOMMENT, ARG / ARGTYPE / ARGCOMMENT, RESULT / RESULTTYPE /
+   RESULTCOMMENT lines, in file order, as the TS best-parser reads them.
+   The text is the file's (CP1252), not NUL-terminated. */
+typedef enum {
+    EDXN_DESC_JOB, EDXN_DESC_JOB_COMMENT,
+    EDXN_DESC_ARG, EDXN_DESC_ARG_TYPE, EDXN_DESC_ARG_COMMENT,
+    EDXN_DESC_RESULT, EDXN_DESC_RESULT_TYPE, EDXN_DESC_RESULT_COMMENT
+} edxn_desc_key_t;
+
+/* Called for each line; return non-zero to stop. */
+typedef int (*edxn_desc_fn)(void *ctx, edxn_desc_key_t key, const char *val, size_t len);
+
+/* Walk the description lines; 0 when done or stopped, EDXN_ERR_* when the
+   file has no text section (legacy format). */
+edxn_error_t edxn_prg_describe(const edxn_prg_t *prg, edxn_desc_fn fn, void *ctx);
+
 edxn_error_t edxn_prg_parse(edxn_prg_t *prg, const uint8_t *data, size_t len);
 void         edxn_prg_free(edxn_prg_t *prg);
 

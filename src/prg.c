@@ -95,6 +95,42 @@ static void parse_ediabas_metadata(edxn_prg_t *prg) {
     }
 }
 
+static const struct { const char *key; uint8_t len; uint8_t id; } desc_keys[] = {
+    { "JOBNAME", 7, EDXN_DESC_JOB },        { "JOBCOMMENT", 10, EDXN_DESC_JOB_COMMENT },
+    { "ARG", 3, EDXN_DESC_ARG },            { "ARGTYPE", 7, EDXN_DESC_ARG_TYPE },
+    { "ARGCOMMENT", 10, EDXN_DESC_ARG_COMMENT },
+    { "RESULT", 6, EDXN_DESC_RESULT },      { "RESULTTYPE", 10, EDXN_DESC_RESULT_TYPE },
+    { "RESULTCOMMENT", 13, EDXN_DESC_RESULT_COMMENT },
+};
+
+edxn_error_t edxn_prg_describe(const edxn_prg_t *prg, edxn_desc_fn fn, void *ctx) {
+    if (!prg || !fn || !prg->decoded || prg->decoded_len <= EDXN_OBJECT_DATA_START)
+        return EDXN_ERR_INVALID_PRG;
+    const char *p = (const char *)(prg->decoded + EDXN_OBJECT_DATA_START);
+    const char *end = (const char *)(prg->decoded + prg->decoded_len);
+    while (p < end) {
+        const char *le = p;
+        while (le < end && *le != '\n' && *le != '\r') le++;
+        const char *colon = memchr(p, ':', (size_t)(le - p));
+        if (colon) {
+            const char *k = p, *v = colon + 1;
+            size_t kl = (size_t)(colon - p);
+            while (kl && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) kl--;
+            while (v < le && (*v == ' ' || *v == '\t')) v++;
+            size_t vl = (size_t)(le - v);
+            while (vl && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+            for (size_t i = 0; i < sizeof desc_keys / sizeof desc_keys[0]; i++)
+                if (kl == desc_keys[i].len && !memcmp(k, desc_keys[i].key, kl)) {
+                    if (fn(ctx, (edxn_desc_key_t)desc_keys[i].id, v, vl)) return EDXN_OK;
+                    break;
+                }
+        }
+        p = le;
+        while (p < end && (*p == '\n' || *p == '\r')) p++;
+    }
+    return EDXN_OK;
+}
+
 static edxn_error_t parse_ediabas_jobs(edxn_prg_t *prg) {
     const uint8_t *buf = prg->raw;
     size_t len = prg->raw_len;

@@ -79,12 +79,39 @@ static void test_find_job(void) {
     printf("  PASS: test_find_job\n");
 }
 
+struct desc_log { char text[512]; size_t n; };
+static int desc_cb(void *ctx, edxn_desc_key_t key, const char *val, size_t len) {
+    struct desc_log *l = ctx;
+    l->n += (size_t)snprintf(l->text + l->n, sizeof l->text - l->n, "%d=%.*s|", (int)key, (int)len, val);
+    return 0;
+}
+
+static void test_describe(void) {
+    /* A made-up SGBD's text section, XOR 0xF7 from 0xA0 as on disk. */
+    static const char text[] =
+        "ECU:Demo\r\nJOBNAME:READ\r\nJOBCOMMENT:Reads it\r\nARG:N\r\nARGTYPE:int\r\n"
+        "ARGCOMMENT: how many \r\nRESULT:V\r\nRESULTTYPE:real\r\nRESULTCOMMENT:value\r\n"
+        "JOBNAME:INFO\r\nARGX:not a key\r\n";
+    uint8_t buf[0xA0 + sizeof text] = {0};
+    memcpy(buf, "@EDIABAS OBJECT", 15);
+    buf[0x10] = 1;
+    for (size_t i = 0; i < sizeof text - 1; i++) buf[0xA0 + i] = (uint8_t)text[i] ^ 0xF7;
+    edxn_prg_t prg;
+    assert(edxn_prg_parse(&prg, buf, 0xA0 + sizeof text - 1) == EDXN_OK);
+    struct desc_log l = { "", 0 };
+    assert(edxn_prg_describe(&prg, desc_cb, &l) == EDXN_OK);
+    assert(!strcmp(l.text, "0=READ|1=Reads it|2=N|3=int|4=how many|5=V|6=real|7=value|0=INFO|"));
+    edxn_prg_free(&prg);
+    printf("  PASS: test_describe\n");
+}
+
 int main(void) {
     printf("PRG parser tests:\n");
     test_legacy_magic();
     test_invalid_magic();
     test_ediabas_object_magic();
     test_find_job();
+    test_describe();
     printf("All PRG tests passed.\n");
     return 0;
 }
