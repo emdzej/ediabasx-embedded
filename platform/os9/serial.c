@@ -90,7 +90,7 @@ static size_t timed_read(int path, uint8_t *buf, size_t count, uint32_t timeout_
             continue;
         }
         if (now_ms() - start >= timeout_ms) break;
-        os9_sleep(1);
+        os9_sleep(2); /* to the next tick: sleep(1) only yields on the real kernel, a spin */
     }
     return got;
 }
