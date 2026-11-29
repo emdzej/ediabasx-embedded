@@ -1,7 +1,8 @@
 /* OS-9 (NavX on the BMW MK4 nav) file-backed loaders for SGBD variant
    resolution (GRP→PRG) and external table files (tabsetex). The context
-   is the ECU directory. RBF file names are case-insensitive, so unlike
-   the POSIX loaders no directory scan is needed. */
+   is the ECU directory. Names come in any case (a group's variant in
+   lower case) and the files may be in another (a disc's), so the name is
+   tried as given, then in upper and lower case. */
 
 #include "ediabasx/vm.h"
 #include "ediabasx/prg.h"
@@ -9,8 +10,26 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint8_t *read_whole_file(const char *path, size_t *out_len) {
+static FILE *open_any_case(const char *path) {
     FILE *f = fopen(path, "r");
+    char b[256];
+    size_t n = strlen(path);
+    if (f || n >= sizeof(b)) return f;
+    const char *slash = strrchr(path, '/');
+    size_t name = slash ? (size_t)(slash - path) + 1 : 0;
+    for (int k = 0; k < 2 && !f; k++) {
+        memcpy(b, path, n + 1);
+        for (char *p = b + name; *p; p++) {
+            if (k == 0 && *p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
+            if (k == 1 && *p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+        }
+        f = fopen(b, "r");
+    }
+    return f;
+}
+
+static uint8_t *read_whole_file(const char *path, size_t *out_len) {
+    FILE *f = open_any_case(path);
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
