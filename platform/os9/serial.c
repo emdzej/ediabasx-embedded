@@ -177,25 +177,34 @@ static edxn_error_t ds2_exchange(edxn_serial_t *s,
     return EDXN_OK;
 }
 
+/* t1 from navxd, on the first frame: a job that only asks the interface
+ * (xbatt, xignit) never takes the line from navxd. */
+static edxn_error_t claim_line(edxn_serial_t *s) {
+    if (s->path >= 0) return EDXN_OK;
+    struct line_mode m = line_mode_for(s->baud_rate);
+    int p = line_claim(&m, CLAIM_TICKS);
+    if (p < 0) {
+        fprintf(stderr, "K-line: navxd didn't hand t1 over (%d)\n", p);
+        return EDXN_ERR_TRANSPORT;
+    }
+    s->path = p;
+    s->claimed = true;
+    flush_input(p);
+    s->last_activity = 0;
+    return EDXN_OK;
+}
+
 static edxn_error_t serial_connect(edxn_transport_t *t) {
     edxn_serial_t *s = (edxn_serial_t *)t;
     if (s->connected) return EDXN_OK;
-    struct line_mode m = line_mode_for(s->baud_rate);
-    if (strcmp(s->port, "/t1") == 0) {
-        int p = line_claim(&m, CLAIM_TICKS);
-        if (p < 0) {
-            fprintf(stderr, "K-line: navxd didn't hand t1 over (%d)\n", p);
-            return EDXN_ERR_TRANSPORT;
-        }
-        s->path = p;
-        s->claimed = true;
-    } else {
+    if (strcmp(s->port, "/t1") != 0) {
+        struct line_mode m = line_mode_for(s->baud_rate);
         int p = os9_open(s->port, FAM_UPDATE);
         if (p < 0) return EDXN_ERR_TRANSPORT;
         s->path = p;
         line_set(p, &m); /* a device without scspiluart's options keeps its own */
+        flush_input(s->path);
     }
-    flush_input(s->path);
     s->connected = true;
     s->last_activity = 0;
     return EDXN_OK;
@@ -217,6 +226,7 @@ static edxn_error_t serial_send(edxn_transport_t *t,
                                  uint8_t *resp, size_t *resp_len, size_t resp_cap) {
     edxn_serial_t *s = (edxn_serial_t *)t;
     if (!s->connected) return EDXN_ERR_TRANSPORT;
+    if (claim_line(s) != EDXN_OK) return EDXN_ERR_TRANSPORT;
     edxn_error_t err = EDXN_ERR_TRANSPORT;
     for (int i = 0; i <= s->comm_repeats; i++) {
         err = ds2_exchange(s, req, req_len, resp, resp_len, resp_cap);
@@ -236,7 +246,7 @@ static edxn_error_t serial_set_parameter(edxn_transport_t *t, uint16_t param, ui
     case 0: s->concept = (uint16_t)value; break;
     case 1:
         s->baud_rate = value;
-        if (s->connected) {
+        if (s->path >= 0) {
             struct line_mode m = line_mode_for(value);
             line_set(s->path, &m);
         }
@@ -250,6 +260,16 @@ static edxn_error_t serial_set_parameter(edxn_transport_t *t, uint16_t param, ui
     default: break;
     }
     return EDXN_OK;
+}
+
+/* xraw: commands to the interface itself (ADS / EDIC: FA …, as UTILITY's
+ * STATUS_ZUENDUNG sends). A plain K-line cable has none, and they mustn't
+ * go out on the K-line or take t1 from navxd: refused, as a cable without
+ * them answers. */
+static edxn_error_t serial_raw_data(edxn_transport_t *t, const uint8_t *req, size_t req_len, uint8_t *resp, size_t *resp_len, size_t resp_cap) {
+    (void)t, (void)req, (void)req_len, (void)resp, (void)resp_cap;
+    *resp_len = 0;
+    return EDXN_ERR_TRANSPORT;
 }
 
 static bool serial_is_connected(edxn_transport_t *t) { return ((edxn_serial_t *)t)->connected; }
@@ -290,6 +310,7 @@ static const edxn_transport_t vtable = {
     .connect = serial_connect,
     .disconnect = serial_disconnect,
     .send = serial_send,
+    .raw_data = serial_raw_data,
     .transmit_frequent = serial_transmit_frequent,
     .receive_frequent = serial_receive_frequent,
     .stop_frequent = serial_stop_frequent,
@@ -322,3 +343,15 @@ void edxn_serial_destroy(edxn_serial_t *s) {
 }
 
 edxn_transport_t *edxn_serial_transport(edxn_serial_t *s) { return &s->base; }
+
+uint32_t edxn_serial_quiet_ms(edxn_serial_t *s) {
+    if (!s || !s->claimed) return 0;
+    return s->last_activity ? now_ms() - s->last_activity : 0xffffffffu;
+}
+
+void edxn_serial_release(edxn_serial_t *s) {
+    if (!s || !s->claimed) return;
+    line_release(s->path);
+    s->path = -1;
+    s->claimed = false;
+}

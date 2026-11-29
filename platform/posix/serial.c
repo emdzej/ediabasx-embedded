@@ -522,3 +522,11 @@ void edxn_serial_destroy(edxn_serial_t *s) {
 edxn_transport_t *edxn_serial_transport(edxn_serial_t *s) {
     return &s->base;
 }
+
+/* The OS-9 build's line hand-back (serial.h); a host cable is never shared. */
+uint32_t edxn_serial_quiet_ms(edxn_serial_t *s) {
+    (void)s;
+    return 0;
+}
+
+void edxn_serial_release(edxn_serial_t *s) { (void)s; }
