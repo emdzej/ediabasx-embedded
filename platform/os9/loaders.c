@@ -17,11 +17,14 @@ static FILE *open_any_case(const char *path) {
     if (f || n >= sizeof(b)) return f;
     const char *slash = strrchr(path, '/');
     size_t name = slash ? (size_t)(slash - path) + 1 : 0;
-    for (int k = 0; k < 2 && !f; k++) {
+    /* upper, lower; then with '-' and ' ' as '_' (an ISO 9660 disc's names) */
+    int iso = (strchr(path, '-') || strchr(path, ' '));
+    for (int k = 0; k < (iso ? 4 : 2) && !f; k++) {
         memcpy(b, path, n + 1);
         for (char *p = b + name; *p; p++) {
-            if (k == 0 && *p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
-            if (k == 1 && *p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+            if ((k & 1) == 0 && *p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
+            if ((k & 1) == 1 && *p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+            if (k >= 2 && (*p == '-' || *p == ' ')) *p = '_';
         }
         f = fopen(b, "r");
     }
