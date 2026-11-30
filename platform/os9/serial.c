@@ -147,7 +147,8 @@ static edxn_error_t ds2_exchange(edxn_serial_t *s,
         }
     }
 
-    int hdr_len = s->concept == 0x0001 ? 3 : 2;
+    /* Concept 1, DS1 and DS2 are all DS2-framed: the length second (ediabasx's SerialInterface) */
+    int hdr_len = 2;
     uint8_t hdr[3] = {0};
     size_t n = timed_read(s->path, hdr, (size_t)hdr_len, s->timeout_std + ADD_REC_TIMEOUT);
     if (n != (size_t)hdr_len) {
@@ -156,7 +157,7 @@ static edxn_error_t ds2_exchange(edxn_serial_t *s,
     }
     ds2_trace("hdr", hdr, (size_t)hdr_len);
 
-    int total = s->concept == 0x0001 ? (int)hdr[2] : (int)hdr[1];
+    int total = (int)hdr[1];
     if (total < hdr_len || (size_t)total > resp_cap) return EDXN_ERR_TRANSPORT;
     memcpy(resp, hdr, (size_t)hdr_len);
 

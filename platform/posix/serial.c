@@ -294,7 +294,8 @@ static edxn_error_t ds2_exchange(edxn_serial_t *s,
     }
 
     /* Read response header */
-    int hdr_len = (s->concept == 0x0001) ? 3 : 2;
+    /* Concept 1, DS1 and DS2 are all DS2-framed: the length second (ediabasx's SerialInterface) */
+    int hdr_len = 2;
     uint8_t hdr[3] = {0};
     ssize_t n = timed_read(s->fd, hdr, (size_t)hdr_len, s->timeout_std + ADD_REC_TIMEOUT);
     if (n != hdr_len) {
@@ -304,7 +305,7 @@ static edxn_error_t ds2_exchange(edxn_serial_t *s,
     ds2_trace("hdr", hdr, (size_t)hdr_len);
 
     /* Total telegram length from header */
-    int total = (s->concept == 0x0001) ? (int)hdr[2] : (int)hdr[1];
+    int total = (int)hdr[1];
     if (total < hdr_len || (size_t)total > resp_cap) {
         if (getenv("EDXN_TRACE")) fprintf(stderr, "[ds2] bad length: total=%d hdr=%d cap=%zu\n", total, hdr_len, resp_cap);
         return EDXN_ERR_TRANSPORT;
