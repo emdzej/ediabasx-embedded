@@ -90,9 +90,7 @@ void edxn_vm_free(edxn_vm_t *vm) {
     free(vm->external_tables_bytes);
 
     /* Close open file handles */
-    for (size_t i = 0; i < EDXN_MAX_FILES; i++) {
-        if (vm->files[i].used && vm->files[i].fp) fclose(vm->files[i].fp);
-    }
+    for (size_t i = 0; i < EDXN_MAX_FILES; i++) free(vm->files[i].data);
 
     memset(vm, 0, sizeof(*vm));
 }
@@ -128,9 +126,8 @@ void edxn_vm_reset(edxn_vm_t *vm) {
     for (size_t i = 0; i < EDXN_SHM_MAX_ENTRIES; i++) vm->shm[i].used = false;
     for (size_t i = 0; i < EDXN_CFG_MAX_ENTRIES; i++) vm->cfg[i].used = false;
     for (size_t i = 0; i < EDXN_MAX_FILES; i++) {
-        if (vm->files[i].used && vm->files[i].fp) fclose(vm->files[i].fp);
-        vm->files[i].used = false;
-        vm->files[i].fp = NULL;
+        free(vm->files[i].data);
+        memset(&vm->files[i], 0, sizeof(vm->files[i]));
     }
     vm->job_status[0]   = '\0';
     vm->progress_text[0] = '\0';
@@ -271,6 +268,29 @@ static edxn_error_t dispatch(edxn_vm_t *vm, uint8_t opcode,
     return EDXN_ERR_ILLEGAL_OPCODE;
 }
 
+int edxn_io_call(edxn_io_t *io, uint8_t op, uint32_t a0, uint32_t a1,
+                 const uint8_t *req, size_t rlen, size_t resp_cap,
+                 edxn_error_t *err, uint32_t *val) {
+    uint8_t idx = io->seq++;
+    if (idx < io->n_done) {                       /* replay */
+        *err = (edxn_error_t)io->log[idx].err;
+        *val = io->log[idx].val;
+        return 1;
+    }
+    if (idx >= EDXN_IO_LOG_MAX || rlen > EDXN_IO_REQ_MAX) {
+        *err = EDXN_ERR_TRANSPORT; *val = 0;
+        return 1;
+    }
+    io->op = op; io->arg0 = a0; io->arg1 = a1;
+    io->req_len = (uint16_t)rlen;
+    if (rlen) memcpy(io->req, req, rlen);
+    io->resp_len = 0;
+    io->resp_cap = (uint16_t)(resp_cap > EDXN_IO_RESP_MAX ? EDXN_IO_RESP_MAX : resp_cap);
+    io->pending = 1;
+    *err = EDXN_WAIT; *val = 0;
+    return 0;
+}
+
 edxn_error_t edxn_vm_step(edxn_vm_t *vm) {
     if (vm->halted)
         return EDXN_OK;
@@ -290,7 +310,17 @@ edxn_error_t edxn_vm_step(edxn_vm_t *vm) {
         fprintf(stderr, "[vm] pc=%04" PRIX32 " op=%02X z=%d c=%d s=%d\n",
                 saved_pc, inst.opcode, vm->flags.z, vm->flags.c, vm->flags.s);
 
+    if (vm->io) { vm->io->seq = 0; }
     err = dispatch(vm, inst.opcode, &inst.arg0, &inst.arg1);
+    if (vm->io) {
+        if (vm->io->pending) {
+            /* Parked on a host request: re-execute this opcode after the reply. */
+            vm->pc = saved_pc;
+            vm->halted = false;
+            return EDXN_WAIT;
+        }
+        vm->io->n_done = 0;
+    }
     return err;
 }
 
@@ -301,21 +331,28 @@ edxn_error_t edxn_vm_step(edxn_vm_t *vm) {
 static edxn_error_t run_job_with_bin(edxn_vm_t *vm, int job_idx,
                                       const char *args,
                                       const uint8_t *bin, size_t bin_len) {
-    edxn_transport_t *saved_transport = vm->transport;
-    bool saved_init = vm->initialized;
-    edxn_vm_reset(vm);
-    vm->transport = saved_transport;
-    vm->initialized = saved_init;
-    edxn_vm_set_params(vm, args);
-    /* `reset` zeroed `param_binary_len`; apply the caller's binary
-       payload (or clear if none) now, after reset. */
-    edxn_vm_set_binary_params(vm, bin, bin_len);
-    vm->pc = vm->prg->jobs[job_idx].code_offset;
+    if (!vm->job_active) {
+        edxn_transport_t *saved_transport = vm->transport;
+        bool saved_init = vm->initialized;
+        edxn_vm_reset(vm);
+        vm->transport = saved_transport;
+        vm->initialized = saved_init;
+        edxn_vm_set_params(vm, args);
+        /* `reset` zeroed `param_binary_len`; apply the caller's binary
+           payload (or clear if none) now, after reset. */
+        edxn_vm_set_binary_params(vm, bin, bin_len);
+        vm->pc = vm->prg->jobs[job_idx].code_offset;
+        vm->job_active = true;
+        if (vm->io) { vm->io->n_done = 0; vm->io->pending = 0; }
+    }
+    /* else: resuming a job parked on EDXN_WAIT; same call, same arguments. */
 
     while (!vm->halted) {
         edxn_error_t err = edxn_vm_step(vm);
-        if (err != EDXN_OK) return err;
+        if (err == EDXN_WAIT) return err;   /* stay job_active */
+        if (err != EDXN_OK) { vm->job_active = false; return err; }
     }
+    vm->job_active = false;
     return EDXN_OK;
 }
 

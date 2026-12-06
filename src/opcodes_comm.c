@@ -19,6 +19,8 @@
 #include "vm_internal.h"
 
 static edxn_error_t comm_error(edxn_vm_t *vm) {
+    /* Parked on a host request: not a failure, the opcode is re-executed after the reply. */
+    if (vm->io && vm->io->pending) return EDXN_WAIT;
     /* Mirrors TS: when a comm error fires and the trap mask is set,
        mark errorTrapBitNr = 0x40000000 (general error) so jt/jnt fire. */
     if (vm->error_trap_mask) {

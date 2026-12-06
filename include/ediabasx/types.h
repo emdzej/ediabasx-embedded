@@ -67,6 +67,7 @@ typedef enum {
     EDXN_ERR_TRAP,          /* 0x4D eerr — raised trap; bit_nr holds detail */
     EDXN_ERR_GENERR,        /* 0xAC generr — user-requested error */
     EDXN_ERR_BAD_FLOAT,     /* float Inf/NaN, BIP_0011 */
+    EDXN_WAIT = 100,        /* NOT an error: the VM is parked on a host request (suspension) */
 } edxn_error_t;
 
 #endif

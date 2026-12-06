@@ -1,5 +1,5 @@
-> **Frozen. Moved to PROBE.** This code now lives in `probe/native/ediabas` (single canonical C source tree for all targets).
-> Do not change it here; make C core changes in `probe/native`. Last state in this repo: a229be0 (strcat and sign-extension fixes ported from probe).
+> **Canonical C source of the BEST/2 VM.** [PROBE](https://github.com/emdzej/probe) uses this repo as a git submodule
+> (`probe/native/ediabas`); bimmerz-box uses it as an ESP-IDF component. Make C core changes here, once.
 
 # ediabasx-embedded
 
@@ -301,6 +301,14 @@ This repository contains no BMW proprietary data. All DATEN files, SGBDs, and IP
 ## Disclaimer
 
 This project is for educational and research purposes only. It is not affiliated with BMW AG.
+
+## PROBE host ABI
+
+`include/probe/` is the host-facing ABI shared by PROBE's two VMs: `status.h` (PROBE_DONE / PROBE_WAIT_* and the
+wire ops), `ediabas.h` (the `probe_ediabas_*` handle: sync or async hosts, PROBE_WAIT_EXCHANGE/FILE/TIME) and
+`results.h` (the job-result blob). inpax-embedded's `probe_inpa` handle includes `status.h` and `results.h` from
+here. Build with `-DPROBE_NO_FILE_OPS` for targets without files (fopen always fails). Design notes:
+`docs/native-abi.md` in the probe repo.
 
 ---
 

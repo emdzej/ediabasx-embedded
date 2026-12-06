@@ -21,6 +21,7 @@ if(ESP_PLATFORM)
         src/result.c
         src/table.c
         src/decode.c
+        src/probe.c
     )
     idf_component_register(
         SRCS ${_edxn_srcs}
@@ -55,6 +56,7 @@ add_library(ediabasx
   src/result.c
   src/table.c
   src/decode.c
+  src/probe.c
 )
 
 # Platform-specific sources
@@ -81,6 +83,10 @@ if(EDXN_BUILD_TESTS)
   add_executable(test_ediabas test/test_ediabas.c)
   target_link_libraries(test_ediabas ediabasx)
   add_test(NAME ediabas_wrapper COMMAND test_ediabas)
+
+  add_executable(test_probe test/test_probe.c)
+  target_link_libraries(test_probe ediabasx)
+  add_test(NAME probe_abi COMMAND test_probe)
 
   add_executable(edxn_run test/run.c)
   target_link_libraries(edxn_run ediabasx)

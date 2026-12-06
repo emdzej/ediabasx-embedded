@@ -33,7 +33,7 @@
 #include "decode.h"
 #include "transport.h"
 #include "result.h"
-#include <stdio.h>
+#include <stddef.h>
 
 #define EDXN_MAX_RESULT_SETS 256
 #define EDXN_MAX_PARAMS      64
@@ -60,9 +60,12 @@ typedef struct {
     bool    used;
 } edxn_cfg_entry_t;
 
+/* BEST/2 file handle (fopen..ftellln). The file is read whole through `file_loader` and served from memory, so
+   the core never touches FILE *. Read-only, like the original opcodes. */
 typedef struct {
-    FILE *fp;
-    bool  used;
+    uint8_t *data;       /* owned (malloc'd by the loader) */
+    size_t   len, pos;
+    bool     used;
 } edxn_file_handle_t;
 
 typedef struct {
@@ -96,6 +99,39 @@ typedef edxn_error_t (*edxn_table_loader_fn)(void *ctx, const char *file_name,
                                               edxn_prg_t **out_prg,
                                               uint8_t **out_bytes);
 
+/* Data file loader for the fopen opcode: returns the whole file, malloc'd (the VM frees it on fclose/reset).
+   May return EDXN_WAIT in async mode (the opcode is replayed after the host's reply). NULL = the stdio default,
+   unless the core is built with PROBE_NO_FILE_OPS (then fopen always fails with handle -1). */
+#ifndef EDXN_FILE_MAX_BYTES
+#define EDXN_FILE_MAX_BYTES (1024u * 1024u)   /* fopen refuses larger files (whole file is held in RAM) */
+#endif
+typedef edxn_error_t (*edxn_file_loader_fn)(void *ctx, const char *path, uint8_t **out_bytes, size_t *out_len);
+
+/* Suspension state (see docs/native-abi.md). Owned by the host adapter, referenced by the VM
+   through `vm->io`; NULL means "call the transport directly" (the original synchronous mode).
+   An opcode that hits the wire is re-executed after the host's reply: the calls it already made
+   are replayed from `log`, so only the first unanswered call becomes a request. */
+#define EDXN_IO_REQ_MAX   512
+#define EDXN_IO_RESP_MAX  256
+#define EDXN_IO_LOG_MAX   32
+typedef struct {
+    uint8_t  pending;              /* a request is parked, awaiting the host */
+    uint8_t  seq, n_done;          /* calls made / answered during the current opcode */
+    uint8_t  op;                   /* probe_wire_op_t of the parked request */
+    uint32_t arg0, arg1;
+    uint16_t req_len, resp_len, resp_cap;
+    uint8_t  req[EDXN_IO_REQ_MAX];
+    uint8_t  resp[EDXN_IO_RESP_MAX];
+    struct { int32_t err; uint32_t val; } log[EDXN_IO_LOG_MAX];
+} edxn_io_t;
+
+/* The one place a request is parked / an answer replayed (used by opcodes and by the host
+   adapter's proxy transport). Returns 1 when `*err`/`*val` hold an answer (replayed, or an
+   immediate failure), 0 when the request was parked (`*err` = EDXN_WAIT). */
+int edxn_io_call(edxn_io_t *io, uint8_t op, uint32_t a0, uint32_t a1,
+                 const uint8_t *req, size_t rlen, size_t resp_cap,
+                 edxn_error_t *err, uint32_t *val);
+
 struct edxn_vm {
     edxn_prg_t          *prg;
     edxn_registers_t     regs;
@@ -117,6 +153,8 @@ struct edxn_vm {
 
     /* Transport */
     edxn_transport_t    *transport;
+    edxn_io_t           *io;            /* suspension state, or NULL (synchronous) */
+    bool                 job_active;    /* a job is parked mid-run; exec_raw_data resumes it */
     bool                 initialized;
 
     /* Table state */
@@ -165,6 +203,8 @@ struct edxn_vm {
 
     /* File handles (fopen/fclose/fread/etc.) */
     edxn_file_handle_t   files[EDXN_MAX_FILES];
+    edxn_file_loader_fn  file_loader;
+    void                *file_loader_ctx;
 
     /* GRP → PRG variant resolution (mirrors TS Ediabas.runIdentAfterInit). */
     edxn_sgbd_loader_fn  sgbd_loader;

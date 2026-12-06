@@ -14,10 +14,14 @@
  */
 
 #include "vm_internal.h"
+#include "probe/status.h"
 #include <inttypes.h>
 #include <time.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ── Helpers ──────────────────────────────────────────────────────── */
 
@@ -188,6 +192,41 @@ static edxn_cfg_entry_t *cfg_alloc(edxn_vm_t *vm) {
         if (!vm->cfg[i].used) return &vm->cfg[i];
     return NULL;
 }
+
+static edxn_file_handle_t *file_at(edxn_vm_t *vm, int32_t h) {
+    return (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used) ? &vm->files[h] : NULL;
+}
+
+static int file_getc(edxn_file_handle_t *f) {
+    return f->pos < f->len ? f->data[f->pos++] : -1;
+}
+
+#ifndef PROBE_NO_FILE_OPS
+/* Default loader when the host sets none: read the whole file with stdio (POSIX/ESP-IDF VFS builds). */
+static edxn_error_t file_load_stdio(const char *path, uint8_t **out, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return EDXN_ERR_FILE_IO;
+    size_t cap = 4096, n = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    while (buf) {
+        size_t got = fread(buf + n, 1, cap - n, fp);
+        n += got;
+        if (got == 0) break;
+        if (n > EDXN_FILE_MAX_BYTES) { free(buf); fclose(fp); return EDXN_ERR_FILE_IO; }
+        if (n == cap) {
+            uint8_t *bigger = (uint8_t *)realloc(buf, cap * 2);
+            if (!bigger) { free(buf); buf = NULL; break; }
+            buf = bigger; cap *= 2;
+        }
+    }
+    int failed = ferror(fp);
+    fclose(fp);
+    if (!buf) return EDXN_ERR_NOMEM;
+    if (failed) { free(buf); return EDXN_ERR_FILE_IO; }
+    *out = buf; *out_len = n;
+    return EDXN_OK;
+}
+#endif
 
 edxn_error_t edxn_op_misc(edxn_vm_t *vm, uint8_t op,
                            const edxn_operand_t *a0, const edxn_operand_t *a1) {
@@ -474,7 +513,15 @@ edxn_error_t edxn_op_misc(edxn_vm_t *vm, uint8_t op,
     /* wait (0x6B) — TS: setTimeout(seconds * 1000) */
     case 0x6B: {
         int32_t secs = edxn_resolve_int(vm, a0);
-        if (secs > 0) usleep((useconds_t)secs * 1000000);
+        if (secs > 0) {
+            if (vm->io) {
+                edxn_error_t e; uint32_t v;
+                edxn_io_call(vm->io, PROBE_OP_WAIT_MS, (uint32_t)secs * 1000u, 0, NULL, 0, 0, &e, &v);
+                if (e == EDXN_WAIT) return e;
+            } else {
+                usleep((useconds_t)secs * 1000000);
+            }
+        }
         return EDXN_OK;
     }
 
@@ -721,40 +768,53 @@ edxn_error_t edxn_op_misc(edxn_vm_t *vm, uint8_t op,
     /* waitex (0xAE) — TS: setTimeout(ms) */
     case 0xAE: {
         int32_t ms = edxn_resolve_int(vm, a0);
-        if (ms > 0) usleep((useconds_t)ms * 1000);
-        return EDXN_OK;
-    }
-
-    /* File I/O — basic stdio-backed implementation. */
-
-    /* fclose (0x59) — TS: filesystem.close(handle) */
-    case 0x59: {
-        int32_t h = edxn_resolve_int(vm, a0);
-        if (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used) {
-            fclose(vm->files[h].fp);
-            vm->files[h].fp = NULL;
-            vm->files[h].used = false;
-        }
-        return EDXN_OK;
-    }
-
-    /* fopen (0x60) — destination = handle (-1 on failure). z=handle==0, s=neg */
-    case 0x60: {
-        if (a0->kind != EDXN_OP_REG) return EDXN_ERR_OPERAND;
-        char path[512];
-        edxn_resolve_string(vm, a1, path, sizeof(path));
-        int h = -1;
-        for (int i = 0; i < EDXN_MAX_FILES; i++) {
-            if (!vm->files[i].used) {
-                FILE *fp = fopen(path, "rb");
-                if (fp) {
-                    vm->files[i].fp = fp;
-                    vm->files[i].used = true;
-                    h = i;
-                }
-                break;
+        if (ms > 0) {
+            if (vm->io) {
+                edxn_error_t e; uint32_t v;
+                edxn_io_call(vm->io, PROBE_OP_WAIT_MS, (uint32_t)ms, 0, NULL, 0, 0, &e, &v);
+                if (e == EDXN_WAIT) return e;
+            } else {
+                usleep((useconds_t)ms * 1000);
             }
         }
+        return EDXN_OK;
+    }
+
+    /* File I/O (0x59..0x66). Files are read whole through vm->file_loader (host-mediated; may park in async
+       mode) and served from memory. PROBE_NO_FILE_OPS: fopen fails (-1), the rest see no open handle. */
+    case 0x59: {   /* fclose */
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a0));
+        if (f) { free(f->data); memset(f, 0, sizeof(*f)); }
+        return EDXN_OK;
+    }
+
+    case 0x60: {   /* fopen — destination = handle (-1 on failure). z=handle==0, s=neg */
+        if (a0->kind != EDXN_OP_REG) return EDXN_ERR_OPERAND;
+        int h = -1;
+#ifndef PROBE_NO_FILE_OPS
+        char path[512];
+        edxn_resolve_string(vm, a1, path, sizeof(path));
+        for (int i = 0; i < EDXN_MAX_FILES; i++) {
+            if (vm->files[i].used) continue;
+            uint8_t *data = NULL;
+            size_t len = 0;
+            edxn_error_t e = vm->file_loader
+                ? vm->file_loader(vm->file_loader_ctx, path, &data, &len)
+                : file_load_stdio(path, &data, &len);
+            if (e == EDXN_WAIT) return e;     /* replayed after the host's reply */
+            if (e == EDXN_OK && len > EDXN_FILE_MAX_BYTES) e = EDXN_ERR_FILE_IO;   /* host loaders too */
+            if (e == EDXN_OK) {
+                vm->files[i].data = data;
+                vm->files[i].len = len;
+                vm->files[i].pos = 0;
+                vm->files[i].used = true;
+                h = i;
+            } else {
+                free(data);
+            }
+            break;
+        }
+#endif
         edxn_reg_set_int(&vm->regs, &a0->u.reg, h);
         uint32_t masked = (uint32_t)h & 0xFF;
         vm->flags.z = (masked == 0);
@@ -762,38 +822,23 @@ edxn_error_t edxn_op_misc(edxn_vm_t *vm, uint8_t op,
         return EDXN_OK;
     }
 
-    /* fread (0x61) — read one byte; c=true on EOF/error */
-    case 0x61: {
+    case 0x61: {   /* fread — one byte; c=true on EOF/error */
         if (a0->kind != EDXN_OP_REG) return EDXN_ERR_OPERAND;
-        int32_t h = edxn_resolve_int(vm, a1);
-        int byte = -1;
-        if (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used) {
-            byte = fgetc(vm->files[h].fp);
-        }
-        if (byte < 0) {
-            edxn_reg_set_int(&vm->regs, &a0->u.reg, 0);
-            vm->flags.c = true;
-        } else {
-            edxn_reg_set_int(&vm->regs, &a0->u.reg, byte);
-            vm->flags.c = false;
-        }
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a1));
+        int byte = f ? file_getc(f) : -1;
+        edxn_reg_set_int(&vm->regs, &a0->u.reg, byte < 0 ? 0 : byte);
+        vm->flags.c = byte < 0;
         return EDXN_OK;
     }
 
-    /* freadln (0x62) — read line; c=true on EOF */
-    case 0x62: {
+    case 0x62: {   /* freadln — one line without CR/LF; c=true on EOF */
         if (a0->kind != EDXN_OP_REG || a0->u.reg.type != EDXN_REG_S) return EDXN_ERR_OPERAND;
-        int32_t h = edxn_resolve_int(vm, a1);
-        if (h < 0 || h >= EDXN_MAX_FILES || !vm->files[h].used) {
-            edxn_reg_clear_s(&vm->regs, a0->u.reg.index);
-            vm->flags.c = true;
-            return EDXN_OK;
-        }
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a1));
         uint8_t buf[EDXN_S_REG_MAXLEN];
         size_t n = 0;
         bool any = false;
         int c;
-        while (n < sizeof(buf) && (c = fgetc(vm->files[h].fp)) != EOF) {
+        while (f && n < sizeof(buf) && (c = file_getc(f)) >= 0) {
             any = true;
             if (c == '\n') break;
             if (c != '\r') buf[n++] = (uint8_t)c;
@@ -808,58 +853,41 @@ edxn_error_t edxn_op_misc(edxn_vm_t *vm, uint8_t op,
         return EDXN_OK;
     }
 
-    /* fseek (0x63) — seek from start by byte offset */
-    case 0x63: {
-        int32_t h = edxn_resolve_int(vm, a0);
+    case 0x63: {   /* fseek — byte offset from start */
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a0));
         int32_t off = edxn_resolve_int(vm, a1);
-        if (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used)
-            fseek(vm->files[h].fp, off, SEEK_SET);
+        if (f && off >= 0) f->pos = (size_t)off;   /* past EOF is allowed; reads then hit EOF */
         return EDXN_OK;
     }
 
-    /* fseekln (0x64) — seek to line N */
-    case 0x64: {
-        int32_t h = edxn_resolve_int(vm, a0);
+    case 0x64: {   /* fseekln — to the start of line N */
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a0));
         int32_t line = edxn_resolve_int(vm, a1);
-        if (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used) {
-            fseek(vm->files[h].fp, 0, SEEK_SET);
-            for (int32_t i = 0; i < line; i++) {
+        if (f) {
+            f->pos = 0;
+            for (int32_t i = 0; i < line && f->pos < f->len; i++) {
                 int c;
-                bool any = false;
-                while ((c = fgetc(vm->files[h].fp)) != EOF) {
-                    any = true;
-                    if (c == '\n') break;
-                }
-                if (!any) break;
+                while ((c = file_getc(f)) >= 0 && c != '\n') {}
             }
         }
         return EDXN_OK;
     }
 
-    /* ftell (0x65) — byte offset */
-    case 0x65: {
+    case 0x65: {   /* ftell — byte offset */
         if (a0->kind != EDXN_OP_REG) return EDXN_ERR_OPERAND;
-        int32_t h = edxn_resolve_int(vm, a1);
-        long pos = 0;
-        if (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used)
-            pos = ftell(vm->files[h].fp);
-        edxn_reg_set_int(&vm->regs, &a0->u.reg, (int32_t)pos);
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a1));
+        edxn_reg_set_int(&vm->regs, &a0->u.reg, f ? (int32_t)f->pos : 0);
         return EDXN_OK;
     }
 
-    /* ftellln (0x66) — line count from start (re-scans) */
-    case 0x66: {
+    case 0x66: {   /* ftellln — newlines before the current position */
         if (a0->kind != EDXN_OP_REG) return EDXN_ERR_OPERAND;
-        int32_t h = edxn_resolve_int(vm, a1);
+        edxn_file_handle_t *f = file_at(vm, edxn_resolve_int(vm, a1));
         int32_t lines = 0;
-        if (h >= 0 && h < EDXN_MAX_FILES && vm->files[h].used) {
-            long save = ftell(vm->files[h].fp);
-            fseek(vm->files[h].fp, 0, SEEK_SET);
-            int c;
-            while ((c = fgetc(vm->files[h].fp)) != EOF && ftell(vm->files[h].fp) <= save) {
-                if (c == '\n') lines++;
-            }
-            fseek(vm->files[h].fp, save, SEEK_SET);
+        if (f) {
+            size_t end = f->pos < f->len ? f->pos : f->len;
+            for (size_t i = 0; i < end; i++)
+                if (f->data[i] == '\n') lines++;
         }
         edxn_reg_set_int(&vm->regs, &a0->u.reg, lines);
         return EDXN_OK;

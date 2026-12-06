@@ -192,6 +192,7 @@ edxn_error_t edxn_op_table(edxn_vm_t *vm, uint8_t op,
                 uint8_t    *ext_bytes = NULL;
                 edxn_error_t err = vm->table_loader(vm->table_loader_ctx,
                     file_name, &ext_prg, &ext_bytes);
+                if (err == EDXN_WAIT) return err;   /* host is fetching the file */
                 if (err == EDXN_OK && ext_prg) {
                     /* Free previously cached external registry */
                     if (vm->external_tables_prg) {

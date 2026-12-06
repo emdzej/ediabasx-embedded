@@ -73,6 +73,19 @@ typedef struct {
     edxn_ediabas_group_map_t group_cache[EDXN_EDIABAS_GROUP_CACHE_MAX];
     size_t                   group_cache_count;
 
+    /* Suspendable exec (see edxn_ediabas_resume). The caller's job/args/bin must stay
+       valid until exec returns something other than EDXN_WAIT. */
+    bool           exec_active;
+    bool           user_done;          /* the user's job finished; only epilogue left */
+    bool           boot_ident_pending; /* auto-IDENT still to run after INITIALISIERUNG */
+    bool           epi_checked;        /* explicit-IDENT variant looked up */
+    bool           swap_pending;       /* a variant swap is owed (name in swap_name) */
+    char           swap_name[EDXN_EDIABAS_VARIANT_NAME_MAX];
+    const char    *x_job;
+    const char    *x_args;
+    const uint8_t *x_bin;
+    size_t         x_bin_len;
+
     bool init_ran;   /* INITIALISIERUNG dispatched on this load */
     bool ident_ran;  /* IDENTIFIKATION dispatched on this load (.grp only) */
 } edxn_ediabas_t;
@@ -85,6 +98,9 @@ void edxn_ediabas_set_sgbd_loader(edxn_ediabas_t *eb,
                                    edxn_sgbd_loader_fn fn, void *ctx);
 void edxn_ediabas_set_table_loader(edxn_ediabas_t *eb,
                                     edxn_table_loader_fn fn, void *ctx);
+/* Data files for the BEST/2 fopen opcode (see edxn_file_loader_fn). */
+void edxn_ediabas_set_file_loader(edxn_ediabas_t *eb,
+                                   edxn_file_loader_fn fn, void *ctx);
 
 /* Bind a parsed PRG (taking ownership of prg/prg_bytes), seed VARIANTE
    from `sgbd_name`'s basename, and run the SGBD's INFO job (if any)
@@ -108,6 +124,11 @@ edxn_error_t edxn_ediabas_exec(edxn_ediabas_t *eb,
 edxn_error_t edxn_ediabas_exec_data(edxn_ediabas_t *eb,
                                      const char *job_name, const char *args,
                                      const uint8_t *bin, size_t bin_len);
+
+/* Suspension: when the VM has an `io` (vm.io != NULL), exec/exec_data may return
+   EDXN_WAIT instead of blocking on the transport. The host answers the parked request
+   (edxn_io_t) and calls this to continue; it returns EDXN_WAIT again, EDXN_OK or an error. */
+edxn_error_t edxn_ediabas_resume(edxn_ediabas_t *eb);
 
 /* Number of **data** sets in the most recent exec — i.e.
    `built_set_count - 1` (clamped at 0). Mirrors C# `apiResultSets`. */

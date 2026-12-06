@@ -223,6 +223,18 @@ static void group_cache_set(edxn_ediabas_t *eb,
 
 /* ── load_sgbd ────────────────────────────────────────────────────── */
 
+/* INFO is pure metadata and never reaches the wire, so it cannot park. If a (malformed)
+   SGBD does anyway, abandon the job rather than leave the VM half-run. */
+static edxn_error_t exec_info(edxn_ediabas_t *eb) {
+    edxn_error_t err = edxn_vm_exec_raw(&eb->vm, "INFO", "");
+    if (err == EDXN_WAIT) {
+        eb->vm.job_active = false;
+        if (eb->vm.io) eb->vm.io->pending = 0;
+        err = EDXN_ERR_TRANSPORT;
+    }
+    return err;
+}
+
 static void release_loaded_prg(edxn_ediabas_t *eb) {
     if (eb->prg) {
         edxn_prg_free(eb->prg);
@@ -249,10 +261,13 @@ edxn_error_t edxn_ediabas_load_sgbd(edxn_ediabas_t *eb,
        transport across the rebind — those are session-scoped, not
        per-SGBD. */
     edxn_transport_t    *saved_transport   = eb->vm.transport;
+    edxn_io_t           *saved_io          = eb->vm.io;
     edxn_sgbd_loader_fn  saved_sgbd_fn     = eb->vm.sgbd_loader;
     void                *saved_sgbd_ctx    = eb->vm.sgbd_loader_ctx;
     edxn_table_loader_fn saved_table_fn    = eb->vm.table_loader;
     void                *saved_table_ctx   = eb->vm.table_loader_ctx;
+    edxn_file_loader_fn  saved_file_fn     = eb->vm.file_loader;
+    void                *saved_file_ctx    = eb->vm.file_loader_ctx;
     edxn_vm_free(&eb->vm);
     edxn_error_t err = edxn_vm_init(&eb->vm, prg);
     if (err != EDXN_OK) {
@@ -262,10 +277,13 @@ edxn_error_t edxn_ediabas_load_sgbd(edxn_ediabas_t *eb,
         return err;
     }
     eb->vm.transport = saved_transport;
+    eb->vm.io = saved_io;
     eb->vm.sgbd_loader = saved_sgbd_fn;
     eb->vm.sgbd_loader_ctx = saved_sgbd_ctx;
     eb->vm.table_loader = saved_table_fn;
     eb->vm.table_loader_ctx = saved_table_ctx;
+    eb->vm.file_loader = saved_file_fn;
+    eb->vm.file_loader_ctx = saved_file_ctx;
 
     eb->prg = prg;
     eb->prg_bytes = prg_bytes;
@@ -286,7 +304,7 @@ edxn_error_t edxn_ediabas_load_sgbd(edxn_ediabas_t *eb,
        into the first user job. Failures are non-fatal — some custom
        SGBDs omit INFO. */
     if (edxn_prg_find_job(prg, "INFO") >= 0) {
-        if (edxn_vm_exec_raw(&eb->vm, "INFO", "") == EDXN_OK) {
+        if (exec_info(eb) == EDXN_OK) {
             system_results_merge(eb, &eb->vm.current_results, /*skip_variante=*/true);
         }
         edxn_result_clear(&eb->vm.current_results);
@@ -301,13 +319,19 @@ edxn_error_t edxn_ediabas_load_sgbd(edxn_ediabas_t *eb,
    TS `Ediabas.swapToVariant`. The variant comes from the sgbd_loader
    callback; we replace eb->prg/prg_bytes wholesale and re-init the
    VM. Failures are non-fatal — we just leave the .grp in place. */
-static void swap_to_variant(edxn_ediabas_t *eb, const char *variant_name) {
-    if (!eb->vm.sgbd_loader) return;
+static edxn_error_t swap_to_variant(edxn_ediabas_t *eb, const char *variant_name) {
+    if (!eb->vm.sgbd_loader) return EDXN_OK;
     edxn_prg_t *new_prg = NULL;
     uint8_t    *new_bytes = NULL;
+    /* Outside any opcode: the replay log restarts at this call (see edxn_io_t). Only the
+       loader call itself can park, before anything is mutated, so a re-entry redoes the
+       whole swap from here. */
+    if (eb->vm.io) eb->vm.io->seq = 0;
     edxn_error_t err = eb->vm.sgbd_loader(eb->vm.sgbd_loader_ctx,
                                             variant_name, &new_prg, &new_bytes);
-    if (err != EDXN_OK || !new_prg) return;
+    if (err == EDXN_WAIT) return EDXN_WAIT;
+    if (eb->vm.io) eb->vm.io->n_done = 0;
+    if (err != EDXN_OK || !new_prg) return EDXN_OK;
 
     /* Take over ownership and re-init VM against the variant. We do
        NOT recurse into load_sgbd here — that would wipe init_ran and
@@ -315,23 +339,29 @@ static void swap_to_variant(edxn_ediabas_t *eb, const char *variant_name) {
        caller's session state. */
     release_loaded_prg(eb);
     edxn_transport_t    *saved_transport   = eb->vm.transport;
+    edxn_io_t           *saved_io          = eb->vm.io;
     edxn_sgbd_loader_fn  saved_sgbd_fn     = eb->vm.sgbd_loader;
     void                *saved_sgbd_ctx    = eb->vm.sgbd_loader_ctx;
     edxn_table_loader_fn saved_table_fn    = eb->vm.table_loader;
     void                *saved_table_ctx   = eb->vm.table_loader_ctx;
+    edxn_file_loader_fn  saved_file_fn     = eb->vm.file_loader;
+    void                *saved_file_ctx    = eb->vm.file_loader_ctx;
     bool                 saved_init        = eb->vm.initialized;
     edxn_vm_free(&eb->vm);
     if (edxn_vm_init(&eb->vm, new_prg) != EDXN_OK) {
         edxn_prg_free(new_prg);
         free(new_prg);
         free(new_bytes);
-        return;
+        return EDXN_OK;
     }
     eb->vm.transport = saved_transport;
+    eb->vm.io = saved_io;
     eb->vm.sgbd_loader = saved_sgbd_fn;
     eb->vm.sgbd_loader_ctx = saved_sgbd_ctx;
     eb->vm.table_loader = saved_table_fn;
     eb->vm.table_loader_ctx = saved_table_ctx;
+    eb->vm.file_loader = saved_file_fn;
+    eb->vm.file_loader_ctx = saved_file_ctx;
     eb->vm.initialized = saved_init;
 
     eb->prg = new_prg;
@@ -356,50 +386,62 @@ static void swap_to_variant(edxn_ediabas_t *eb, const char *variant_name) {
 
     /* Refresh INFO outputs from the variant. */
     if (edxn_prg_find_job(new_prg, "INFO") >= 0) {
-        if (edxn_vm_exec_raw(&eb->vm, "INFO", "") == EDXN_OK) {
+        if (exec_info(eb) == EDXN_OK) {
             system_results_merge(eb, &eb->vm.current_results, /*skip_variante=*/true);
         }
         edxn_result_clear(&eb->vm.current_results);
     }
+    return EDXN_OK;
 }
 
 /* Run IDENTIFIKATION on a .grp, extract VARIANTE, swap. Idempotent
    per load. */
-static void run_ident_and_swap(edxn_ediabas_t *eb) {
-    if (eb->ident_ran) return;
-    if (!eb->prg || eb->prg->header.version != 0) return; /* .grp only */
-    if (edxn_prg_find_job(eb->prg, "IDENTIFIKATION") < 0) return;
-    eb->ident_ran = true;
+static edxn_error_t run_ident_and_swap(edxn_ediabas_t *eb) {
+    if (!eb->swap_pending) {
+        if (eb->ident_ran) return EDXN_OK;
+        if (!eb->prg || eb->prg->header.version != 0) return EDXN_OK; /* .grp only */
+        if (edxn_prg_find_job(eb->prg, "IDENTIFIKATION") < 0) return EDXN_OK;
 
-    if (edxn_vm_exec_raw(&eb->vm, "IDENTIFIKATION", "") != EDXN_OK) return;
+        /* Re-entered after EDXN_WAIT: the job continues, ident_ran is set once it finishes. */
+        edxn_error_t ierr = edxn_vm_exec_raw(&eb->vm, "IDENTIFIKATION", "");
+        if (ierr == EDXN_WAIT) return EDXN_WAIT;
+        eb->ident_ran = true;
+        if (ierr != EDXN_OK) return EDXN_OK;
 
-    /* Scan current_results for VARIANTE (last non-empty wins). */
-    char variant_name[EDXN_EDIABAS_VARIANT_NAME_MAX];
-    variant_name[0] = '\0';
-    for (size_t i = 0; i < eb->vm.current_results.count; i++) {
-        const edxn_result_entry_t *e = &eb->vm.current_results.entries[i];
-        if (e->type == EDXN_TYPE_STRING && strcasecmp(e->name, "VARIANTE") == 0
-            && e->value.bin.len > 0) {
-            size_t n = e->value.bin.len;
-            if (n >= sizeof(variant_name)) n = sizeof(variant_name) - 1;
-            memcpy(variant_name, e->value.bin.data, n);
-            variant_name[n] = '\0';
+        /* Scan current_results for VARIANTE (last non-empty wins). */
+        char variant_name[EDXN_EDIABAS_VARIANT_NAME_MAX];
+        variant_name[0] = '\0';
+        for (size_t i = 0; i < eb->vm.current_results.count; i++) {
+            const edxn_result_entry_t *e = &eb->vm.current_results.entries[i];
+            if (e->type == EDXN_TYPE_STRING && strcasecmp(e->name, "VARIANTE") == 0
+                && e->value.bin.len > 0) {
+                size_t n = e->value.bin.len;
+                if (n >= sizeof(variant_name)) n = sizeof(variant_name) - 1;
+                memcpy(variant_name, e->value.bin.data, n);
+                variant_name[n] = '\0';
+            }
         }
-    }
-    edxn_result_clear(&eb->vm.current_results);
-    if (variant_name[0] == '\0') return;
+        edxn_result_clear(&eb->vm.current_results);
+        if (variant_name[0] == '\0') return EDXN_OK;
 
-    /* Cache group → variant for next load. */
-    char group_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
-    char variant_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
-    strip_extension_lower(eb->sgbd_name, group_lower, sizeof(group_lower));
-    for (size_t i = 0; variant_name[i]; i++) {
-        variant_lower[i] = (char)tolower((unsigned char)variant_name[i]);
-        variant_lower[i + 1] = '\0';
-    }
-    group_cache_set(eb, group_lower, variant_lower);
+        /* Cache group → variant for next load. */
+        char group_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
+        char variant_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
+        strip_extension_lower(eb->sgbd_name, group_lower, sizeof(group_lower));
+        for (size_t i = 0; variant_name[i]; i++) {
+            variant_lower[i] = (char)tolower((unsigned char)variant_name[i]);
+            variant_lower[i + 1] = '\0';
+        }
+        group_cache_set(eb, group_lower, variant_lower);
 
-    swap_to_variant(eb, variant_name);
+        memcpy(eb->swap_name, variant_name, sizeof(eb->swap_name));
+        eb->swap_pending = true;
+    }
+
+    edxn_error_t err = swap_to_variant(eb, eb->swap_name);
+    if (err == EDXN_WAIT) return EDXN_WAIT;
+    eb->swap_pending = false;
+    return EDXN_OK;
 }
 
 /* ── lifecycle ────────────────────────────────────────────────────── */
@@ -448,6 +490,13 @@ void edxn_ediabas_set_table_loader(edxn_ediabas_t *eb,
     eb->vm.table_loader_ctx = ctx;
 }
 
+void edxn_ediabas_set_file_loader(edxn_ediabas_t *eb,
+                                   edxn_file_loader_fn fn, void *ctx) {
+    if (!eb) return;
+    eb->vm.file_loader = fn;
+    eb->vm.file_loader_ctx = ctx;
+}
+
 /* ── exec ─────────────────────────────────────────────────────────── */
 
 static void capture_job_status(edxn_ediabas_t *eb) {
@@ -478,75 +527,118 @@ edxn_error_t edxn_ediabas_exec(edxn_ediabas_t *eb,
     return edxn_ediabas_exec_data(eb, job_name, args, NULL, 0);
 }
 
+static edxn_error_t exec_continue(edxn_ediabas_t *eb);
+
 edxn_error_t edxn_ediabas_exec_data(edxn_ediabas_t *eb,
                                      const char *job_name, const char *args,
                                      const uint8_t *bin, size_t bin_len) {
     if (!eb || !job_name || !eb->prg) return EDXN_ERR_OPERAND;
-    if (!args) args = "";
+    eb->x_job = job_name;
+    eb->x_args = args ? args : "";
+    eb->x_bin = bin;
+    eb->x_bin_len = bin_len;
+    eb->exec_active = true;
+    eb->user_done = false;
+    eb->boot_ident_pending = false;
+    eb->epi_checked = false;
+    eb->swap_pending = false;
+    edxn_error_t err = exec_continue(eb);
+    if (err != EDXN_WAIT) eb->exec_active = false;
+    return err;
+}
+
+edxn_error_t edxn_ediabas_resume(edxn_ediabas_t *eb) {
+    if (!eb || !eb->exec_active) return EDXN_ERR_OPERAND;
+    edxn_error_t err = exec_continue(eb);
+    if (err != EDXN_WAIT) eb->exec_active = false;
+    return err;
+}
+
+/* The exec state machine. Re-entered after every EDXN_WAIT: each stage is guarded by a flag
+   that is set when the stage completes, and the VM resumes a parked job when the same job is
+   requested again, so re-entry lands exactly where the VM parked. */
+static edxn_error_t exec_continue(edxn_ediabas_t *eb) {
+    const char *job_name = eb->x_job;
+    const char *args = eb->x_args;
+    const uint8_t *bin = eb->x_bin;
+    size_t bin_len = eb->x_bin_len;
+    edxn_error_t err;
 
     bool is_explicit_ident = strcasecmp(job_name, "IDENTIFIKATION") == 0;
 
-    /* Bootstrap: INITIALISIERUNG + (for .grp) IDENT/swap. Runs at
-       most once per load. The user's explicit IDENT skips the
-       auto-IDENT and is handled post-job below (matches TS). The
-       bootstrap jobs themselves take no binary payload — that
-       channel is exclusively for the caller's user job. */
-    if (!eb->init_ran && job_name[0] != '_'
-        && strcasecmp(job_name, "INITIALISIERUNG") != 0
-        && edxn_prg_find_job(eb->prg, "INITIALISIERUNG") >= 0) {
-        edxn_vm_exec_raw(&eb->vm, "INITIALISIERUNG", "");
-        edxn_result_clear(&eb->vm.current_results);
-        eb->init_ran = true;
-        eb->vm.initialized = true;
-        if (!is_explicit_ident) {
-            run_ident_and_swap(eb);
+    if (!eb->user_done) {
+        /* Bootstrap: INITIALISIERUNG + (for .grp) IDENT/swap. Runs at
+           most once per load. The user's explicit IDENT skips the
+           auto-IDENT and is handled post-job below (matches TS). The
+           bootstrap jobs themselves take no binary payload — that
+           channel is exclusively for the caller's user job. */
+        if (!eb->init_ran && job_name[0] != '_'
+            && strcasecmp(job_name, "INITIALISIERUNG") != 0
+            && edxn_prg_find_job(eb->prg, "INITIALISIERUNG") >= 0) {
+            err = edxn_vm_exec_raw(&eb->vm, "INITIALISIERUNG", "");
+            if (err == EDXN_WAIT) return err;
+            edxn_result_clear(&eb->vm.current_results);
+            eb->init_ran = true;
+            eb->vm.initialized = true;
+            eb->boot_ident_pending = !is_explicit_ident;
         }
+        if (eb->boot_ident_pending) {
+            err = run_ident_and_swap(eb);
+            if (err == EDXN_WAIT) return err;
+            eb->boot_ident_pending = false;
+        }
+
+        /* Execute the user's job — binary payload applied here. */
+        err = edxn_vm_exec_raw_data(&eb->vm, job_name, args, bin, bin_len);
+        if (err == EDXN_WAIT) return err;
+        if (err != EDXN_OK) return err;
+
+        /* Capture JOB_STATUS into persistent system_results. */
+        capture_job_status(eb);
+        eb->user_done = true;
     }
-
-    /* Execute the user's job — binary payload applied here. */
-    edxn_error_t err = edxn_vm_exec_raw_data(&eb->vm, job_name, args, bin, bin_len);
-    if (err != EDXN_OK) return err;
-
-    /* Capture JOB_STATUS into persistent system_results. */
-    capture_job_status(eb);
 
     /* If the user just ran INITIALISIERUNG explicitly, chain IDENT
        now so .grp resolution still happens. */
-    if (strcasecmp(job_name, "INITIALISIERUNG") == 0) {
+    if (strcasecmp(job_name, "INITIALISIERUNG") == 0 && !eb->epi_checked) {
         eb->init_ran = true;
         eb->vm.initialized = true;
-        run_ident_and_swap(eb);
+        err = run_ident_and_swap(eb);
+        if (err == EDXN_WAIT) return err;
     }
     /* If the user ran IDENT explicitly on a .grp, defer the variant
        swap until AFTER materialisation (mirrors TS executeJob, where
        `mapped` is captured first then swapToVariant fires). Doing the
        swap inline here would `edxn_vm_free` the VM and wipe the IDENT
        results before they reach the response. */
-    bool pending_swap = false;
-    char pending_variant[EDXN_EDIABAS_VARIANT_NAME_MAX];
-    pending_variant[0] = '\0';
-    if (is_explicit_ident && eb->prg->header.version == 0 && !eb->ident_ran) {
-        eb->ident_ran = true;
-        for (size_t i = 0; i < eb->vm.current_results.count; i++) {
-            const edxn_result_entry_t *e = &eb->vm.current_results.entries[i];
-            if (e->type == EDXN_TYPE_STRING && strcasecmp(e->name, "VARIANTE") == 0
-                && e->value.bin.len > 0) {
-                size_t n = e->value.bin.len;
-                if (n >= sizeof(pending_variant)) n = sizeof(pending_variant) - 1;
-                memcpy(pending_variant, e->value.bin.data, n);
-                pending_variant[n] = '\0';
+    if (!eb->epi_checked) {
+        eb->epi_checked = true;
+        if (is_explicit_ident && eb->prg->header.version == 0 && !eb->ident_ran) {
+            char pending_variant[EDXN_EDIABAS_VARIANT_NAME_MAX];
+            pending_variant[0] = '\0';
+            eb->ident_ran = true;
+            for (size_t i = 0; i < eb->vm.current_results.count; i++) {
+                const edxn_result_entry_t *e = &eb->vm.current_results.entries[i];
+                if (e->type == EDXN_TYPE_STRING && strcasecmp(e->name, "VARIANTE") == 0
+                    && e->value.bin.len > 0) {
+                    size_t n = e->value.bin.len;
+                    if (n >= sizeof(pending_variant)) n = sizeof(pending_variant) - 1;
+                    memcpy(pending_variant, e->value.bin.data, n);
+                    pending_variant[n] = '\0';
+                }
             }
-        }
-        if (pending_variant[0] != '\0') {
-            char group_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
-            char variant_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
-            strip_extension_lower(eb->sgbd_name, group_lower, sizeof(group_lower));
-            for (size_t i = 0; pending_variant[i]; i++) {
-                variant_lower[i] = (char)tolower((unsigned char)pending_variant[i]);
-                variant_lower[i + 1] = '\0';
+            if (pending_variant[0] != '\0') {
+                char group_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
+                char variant_lower[EDXN_EDIABAS_VARIANT_NAME_MAX];
+                strip_extension_lower(eb->sgbd_name, group_lower, sizeof(group_lower));
+                for (size_t i = 0; pending_variant[i]; i++) {
+                    variant_lower[i] = (char)tolower((unsigned char)pending_variant[i]);
+                    variant_lower[i + 1] = '\0';
+                }
+                group_cache_set(eb, group_lower, variant_lower);
+                memcpy(eb->swap_name, pending_variant, sizeof(eb->swap_name));
+                eb->swap_pending = true;
             }
-            group_cache_set(eb, group_lower, variant_lower);
-            pending_swap = true;
         }
     }
 
@@ -580,8 +672,10 @@ edxn_error_t edxn_ediabas_exec_data(edxn_ediabas_t *eb,
        variant — we then rebuild built_sets[0] (the system set) so the
        caller sees the variant's metadata (VARIANTE / ECU / ORIGIN /
        REVISION coming from the resolved variant, not the .grp). */
-    if (pending_swap) {
-        swap_to_variant(eb, pending_variant);
+    if (eb->swap_pending) {
+        err = swap_to_variant(eb, eb->swap_name);
+        if (err == EDXN_WAIT) return err;
+        eb->swap_pending = false;
         edxn_result_set_t new_system_set;
         err = build_system_set(eb, job_name, data_set_count, &new_system_set);
         if (err == EDXN_OK) {
