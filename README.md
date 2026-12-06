@@ -1,3 +1,6 @@
+> **Frozen. Moved to PROBE.** This code now lives in `probe/native/ediabas` (single canonical C source tree for all targets).
+> Do not change it here; make C core changes in `probe/native`. Last state in this repo: a229be0 (strcat and sign-extension fixes ported from probe).
+
 # ediabasx-embedded
 
 C11 port of the BMW BEST/2 interpreter — embedded-friendly companion to the
@@ -298,3 +301,7 @@ This repository contains no BMW proprietary data. All DATEN files, SGBDs, and IP
 ## Disclaimer
 
 This project is for educational and research purposes only. It is not affiliated with BMW AG.
+
+---
+
+Designed and built in Poland by [Michał Jaskólski](https://emdzej.pl)
