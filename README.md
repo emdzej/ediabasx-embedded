@@ -294,7 +294,7 @@ If you find this project useful, consider [buying me a coffee](https://buymeacof
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](./LICENSE) — free for noncommercial use (personal projects, research, education, hobby diagnostics on your own car). Commercial use requires a separate licence — open an issue if you need one.
+[GNU AGPL-3.0](LICENSE), with the attribution terms in [NOTICE.md](NOTICE.md). A commercial licence is available for use the AGPL does not suit (closed source, hosted without publishing source): see [COMMERCIAL.md](https://github.com/emdzej/probe/blob/main/COMMERCIAL.md).
 
 This repository contains no BMW proprietary data. All DATEN files, SGBDs, and IPOs that consumers of this library load at runtime must come from a legally-acquired BMW Standard Tools install on the user's own machine.
 
